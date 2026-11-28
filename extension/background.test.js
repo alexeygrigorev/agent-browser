@@ -282,7 +282,7 @@ test('snapshot, selector click and typing dispatch the expected browser operatio
   assert.ok(calls.some(([method, , params]) => method === 'Runtime.evaluate' && params.expression.includes('"selector":"#name"')));
 });
 
-test('auto click on a background tab stays synthetic in the background; mode real still activates', async () => {
+test('auto click on a background tab stays synthetic in the background; mode real uses focus emulation without activating', async () => {
   const { calls, command } = await setup();
   const result = (await command('page.click', { tabId: 8, x: 5, y: 6 })).result;
   assert.equal(result.clicked, true);
@@ -294,17 +294,24 @@ test('auto click on a background tab stays synthetic in the background; mode rea
   assert.equal(tabs.find(tab => tab.id === 7).active, true);
   assert.ok(!calls.some(([method]) => ['Input.dispatchMouseEvent', 'tabs.update', 'windows.update'].includes(method)));
   const real = (await command('page.click', { tabId: 8, x: 5, y: 6, mode: 'real' })).result;
-  assert.equal(real.activatedTab, true);
+  assert.equal(real.activatedTab, undefined);
   assert.equal(real.method, 'real');
+  assert.ok(calls.some(([method, , params]) => method === 'Emulation.setFocusEmulationEnabled' && params.enabled === true));
   assert.ok(calls.some(([method]) => method === 'Input.dispatchMouseEvent'));
+  assert.ok(!calls.some(([method, , params]) => method === 'tabs.update' && params?.active === true));
+  const tabsAfter = (await command('tabs.list')).result;
+  assert.equal(tabsAfter.find(tab => tab.id === 8).active, false);
+  assert.equal(tabsAfter.find(tab => tab.id === 7).active, true);
 });
 
-test('auto click falls back to the real path when the background synthetic step cannot resolve its target', async () => {
+test('auto click falls back to the real path with focus emulation without activating when synthetic step cannot resolve its target', async () => {
   const { calls, command } = await setup({ clickStep: step => step.action === 'synthetic' ? (() => { throw new Error('No element at the requested point'); })() : step.action === 'confirm' ? { ok: true } : step.action === 'landing' ? { landed: true } : { x: step.x ?? 25, y: step.y ?? 40, target: 'button' } });
   const result = (await command('page.click', { tabId: 8, x: 5, y: 6 })).result;
   assert.equal(result.method, 'real');
-  assert.equal(result.activatedTab, true);
+  assert.equal(result.activatedTab, undefined);
+  assert.ok(calls.some(([method, , params]) => method === 'Emulation.setFocusEmulationEnabled' && params.enabled === true));
   assert.ok(calls.some(([method]) => method === 'Input.dispatchMouseEvent'));
+  assert.ok(!calls.some(([method, , params]) => method === 'tabs.update' && params?.active === true));
 });
 
 test('an explicit synthetic click preserves the background tab and active user tab', async () => {
@@ -618,16 +625,21 @@ test('read-only tab listing leaves tabs untouched and CDP control visibly groups
   assert.equal(session.managedGroups[0].ownerId, stored.browserId);
 });
 
-test('created and navigated tabs share an owned group per window', async () => {
+test('created and navigated tabs share an owned group per window and tabs.create uses an unfocused agent window', async () => {
   const { command, calls } = await setup();
   const created = await command('tabs.create', { url: 'https://example.com/new' });
   assert.equal(created.result.groupId, 100);
+  assert.notEqual(created.result.windowId, 1, 'never opens in the user focused window');
+  const second = await command('tabs.create', { url: 'https://example.com/second' });
+  assert.equal(second.result.windowId, created.result.windowId, 'reuses the existing unfocused agent window');
+  assert.equal(second.result.active, false);
   await command('tabs.navigate', { tabId: 7, url: 'https://example.com/changed' });
   await command('groups.manage', { tabId: 9 });
   const groups = (await command('groups.list')).result;
-  assert.equal(groups.length, 2);
-  assert.equal(groups[0].windowId, 1);
-  assert.equal(groups[1].windowId, 2);
+  assert.equal(groups.length, 3);
+  assert.equal(groups[0].windowId, created.result.windowId);
+  assert.equal(groups[1].windowId, 1);
+  assert.equal(groups[2].windowId, 2);
   const grouped = calls.filter(([method]) => method === 'tabs.group');
   assert.equal(grouped[1][1].groupId, 100);
 });
@@ -864,4 +876,65 @@ test('minimized windows fail immediately with WINDOW_MINIMIZED without stealing 
   const restored = (await command('windows.restore', { windowId: 2 })).result;
   assert.equal(restored.state, 'normal');
   assert.equal(restored.focused, false);
+});
+
+test('every background command never calls Page.bringToFront, Target.activateTarget, tabs.update(active:true), windows.update(focused:true), or windows.create(focused:true)', async () => {
+  let screenshotAttempt = 0;
+  const { calls, command, runTimer } = await setup({
+    beforeCommand: method => method === 'Page.captureScreenshot' && ++screenshotAttempt === 1 ? new Promise(() => {}) : undefined
+  });
+
+  // Drive all commands on background tab 8 (in window 1) and new tabs/windows.
+  await command('tabs.list');
+  const created = (await command('tabs.create', { url: 'https://example.com/a' })).result;
+  assert.equal(created.windowId !== 1, true, 'tabs.create never opens in user focused window');
+  assert.match((await command('tabs.create', { url: 'https://example.com/b', active: true })).error, /active:true is disabled/);
+  assert.match((await command('windows.create', { url: 'https://example.com/c', focused: true })).error, /focused:true is disabled/);
+  await command('windows.list');
+  await command('windows.create', { url: 'https://example.com/d' });
+  await command('windows.restore', { windowId: 2 });
+  await command('tabs.navigate', { tabId: 8, url: 'https://example.com/nav', wait: false });
+  await command('groups.manage', { tabId: 8 });
+  await command('groups.list');
+  await command('page.snapshot', { tabId: 8, refs: true });
+  await command('page.evaluate', { tabId: 8, expression: '1+1' });
+  await command('page.click', { tabId: 8, x: 5, y: 6, mode: 'auto' });
+  await command('page.click', { tabId: 8, x: 5, y: 6, mode: 'real' });
+  await command('page.click', { tabId: 8, x: 5, y: 6, mode: 'synthetic' });
+  await command('page.hover', { tabId: 8, x: 5, y: 6 });
+  await command('page.mouse', { tabId: 8, action: 'move', x: 5, y: 6 });
+  await command('page.mouse', { tabId: 8, action: 'down', x: 5, y: 6 });
+  await command('page.mouse', { tabId: 8, action: 'up', x: 5, y: 6 });
+  await command('page.type', { tabId: 8, text: 'hello' });
+  await command('page.key', { tabId: 8, key: 'Enter' });
+  await command('page.scroll', { tabId: 8, y: 200 });
+  await command('page.upload', { tabId: 8, selector: 'input[type=file]', files: ['/tmp/a.txt'] });
+  await command('downloads.list');
+  await command('downloads.info', { id: 11 });
+  await command('dialogs.handle', { tabId: 8, accept: true });
+
+  // Forced screenshot timeout + retry on background tab 8
+  const pendingShot = command('page.screenshot', { tabId: 8 });
+  await sleepless(); await sleepless(); await runTimer(7000);
+  const shot = (await pendingShot).result;
+  assert.equal(shot.attempts, 2);
+
+  // cdp.send must reject foregrounding CDP methods
+  assert.match((await command('cdp.send', { tabId: 8, method: 'Page.bringToFront' })).error, /disabled/);
+  assert.match((await command('cdp.send', { tabId: 8, method: 'Target.activateTarget' })).error, /disabled/);
+  await command('cdp.send', { tabId: 8, method: 'Runtime.evaluate', params: { expression: '1' } });
+
+  await command('groups.release', { tabId: 8 });
+  await command('tabs.close', { tabId: created.id });
+
+  const forbidden = calls.filter(entry => {
+    const [method] = entry;
+    if (method === 'Page.bringToFront' || method === 'Target.activateTarget') return true;
+    if (method === 'tabs.update' && entry[2]?.active === true) return true;
+    if (method === 'windows.update' && entry[2]?.focused === true) return true;
+    if (method === 'windows.create' && entry[1]?.focused === true) return true;
+    return false;
+  });
+  assert.deepEqual(forbidden, [], `Forbidden foregrounding calls detected: ${JSON.stringify(forbidden)}`);
+  assert.ok(calls.some(([method, , params]) => method === 'Emulation.setFocusEmulationEnabled' && params?.enabled === true));
 });

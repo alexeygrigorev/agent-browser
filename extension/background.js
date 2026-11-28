@@ -102,7 +102,11 @@ async function attach(tabId) {
     await initializing.get(tabId);
   }
 }
+const FORBIDDEN_CDP_METHODS = new Set(['Page.bringToFront', 'Target.activateTarget']);
 async function cdp(tabId, method, params = {}, { timeoutMs = CDP_TIMEOUT_MS, cancelOnTimeout = true } = {}) {
+  if (FORBIDDEN_CDP_METHODS.has(method)) {
+    throw new Error(`CDP method ${method} is disabled to preserve background-only operation`);
+  }
   const requestedGeneration = activeGeneration;
   if (!enabled || activeGeneration !== generation) throw new Error('Browser access was disconnected');
   const id = crypto.randomUUID();
@@ -504,20 +508,16 @@ async function click(tabId, params) {
   if (!['auto', 'real', 'synthetic'].includes(mode)) throw new Error('mode must be auto, real, or synthetic');
   if (params.match !== undefined && (typeof params.match !== 'string' || !params.selector)) throw new Error('match is text filter for selector and requires a selector');
   if (!params.selector && !params.ref && !(Number.isFinite(params.x) && Number.isFinite(params.y))) throw new Error('Provide selector or x and y coordinates, or an element ref');
-  let activated = false;
   const step = (action, extra = {}) => pageCall(tabId, clickStep, { selector: params.selector, ref: params.ref, match: params.match, x: params.x, y: params.y, clickCount, ...extra, action });
-  const result = extra => ({ clicked: true, ...extra, ...(activated ? { activatedTab: true } : {}) });
+  const result = extra => ({ clicked: true, ...extra });
   if (mode === 'synthetic') {
     await assertWindowNotMinimized(tabId);
     return result({ ...await step('synthetic'), method: 'synthetic', attempts: 1 });
   }
-  // Background-first (owner request 2026-11-26): activating a hidden tab
-  // switches the visible tab inside the user's window, which is distracting.
-  // When the tab is already active, real input works without disturbance.
-  // When it is not, auto clicks run as a synthetic sequence in the background;
-  // pass mode 'real' (--real) when trusted input or user activation is
-  // required (downloads, file choosers, window.open). A synthetic dispatch
-  // that cannot even resolve its target falls back to the real path below.
+  // Background-first: never activate a tab or raise a window. On a background
+  // tab, auto clicks run synthetically first; if the target cannot be resolved
+  // synthetically or mode 'real' is requested, enable CDP focus emulation and
+  // dispatch CDP mouse events in place without switching tabs or stealing focus.
   const active = mode === 'auto' ? await (async () => {
     const { tab } = await assertWindowNotMinimized(tabId);
     return !!tab.active;
@@ -527,10 +527,10 @@ async function click(tabId, params) {
       return result({ ...await step('synthetic'), method: 'synthetic', background: true, attempts: 1 });
     } catch (error) {
       if (/^Provide selector|WINDOW_MINIMIZED/.test(error.message)) throw error;
-      // target unresolved in a background tab: activate and click for real
     }
   }
-  activated = await ensureForeground(tabId);
+  await assertWindowNotMinimized(tabId);
+  await enableFocusEmulation(tabId);
   let lastError, pressed = false;
   for (let attempt = 1; attempt <= CLICK_ATTEMPTS; attempt++) {
     try {
@@ -636,17 +636,10 @@ async function assertWindowNotMinimized(tabId) {
   return { tab, win };
 }
 
-// Chrome drops or defers real input for a background tab (document.hidden), and
-// it grants no user activation, so a click "succeeds" but downloads, popups and
-// form submits do nothing. Activate the tab within its own window without
-// stealing OS focus from the user's foreground window.
-async function ensureForeground(tabId) {
-  const { tab } = await assertWindowNotMinimized(tabId);
-  if (tab.active) return false;
-  await chrome.tabs.update(tabId, { active: true });
-  const hidden = async () => await pageCall(tabId, () => document.visibilityState).catch(() => 'visible') === 'hidden';
-  for (let i = 0; i < 6 && await hidden(); i++) await sleep(50);
-  return true;
+// Emulate document focus in the renderer without activating the tab or raising
+// Chrome's OS window.
+async function enableFocusEmulation(tabId) {
+  await cdp(tabId, 'Emulation.setFocusEmulationEnabled', { enabled: true }, { timeoutMs: 3000, cancelOnTimeout: false }).catch(() => {});
 }
 
 async function dispatch(method, params = {}) {
@@ -698,6 +691,7 @@ async function dispatch(method, params = {}) {
   if (method === 'windows.create') {
     const url = params.url || 'about:blank';
     if (typeof url !== 'string') throw new Error('url must be a string');
+    if (params.focused === true) throw new Error('windows.create with focused:true is disabled to preserve background-only operation');
     const focused = params.focused === undefined ? false : params.focused;
     if (typeof focused !== 'boolean') throw new Error('focused must be a boolean');
     const state = params.state ?? 'normal';
@@ -758,7 +752,31 @@ async function dispatch(method, params = {}) {
     }));
   }
   if (method === 'tabs.create') {
-    const tab = await chrome.tabs.create({ url: params.url || 'about:blank', active: params.active ?? true });
+    if (params.active === true) throw new Error('tabs.create with active:true is disabled to preserve background-only operation');
+    const url = params.url || 'about:blank';
+    const allWindows = await chrome.windows.getAll();
+    const byId = new Map(allWindows.map(w => [w.id, w]));
+    let agentWin = null;
+    if (params.windowId !== undefined) {
+      const candidate = byId.get(params.windowId);
+      if (candidate && candidate.type === 'normal' && !candidate.focused && candidate.state !== 'minimized') agentWin = candidate;
+    } else {
+      for (const [windowId] of managedGroups) {
+        const group = await existingGroup(windowId);
+        const candidate = group && byId.get(windowId);
+        if (candidate && candidate.type === 'normal' && !candidate.focused && candidate.state !== 'minimized') {
+          agentWin = candidate;
+          break;
+        }
+      }
+    }
+    let tab;
+    if (agentWin) {
+      tab = await chrome.tabs.create({ url, windowId: agentWin.id, active: false });
+    } else {
+      const win = await chrome.windows.create({ url, focused: false, state: 'normal', type: 'normal' });
+      tab = win.tabs?.[0] || (await chrome.tabs.query({ windowId: win.id }))[0];
+    }
     await touchIdleTab(tab.id, true);
     await manageTab(tab.id);
     return chrome.tabs.get(tab.id);
@@ -817,8 +835,8 @@ async function dispatch(method, params = {}) {
   if (method === 'page.mouse') {
     const types = { move: 'mouseMoved', down: 'mousePressed', up: 'mouseReleased' };
     if (!Object.hasOwn(types, params.action)) throw new Error('action must be move, down, or up');
-    if (params.action !== 'move') await ensureForeground(tabId);
-    else await assertWindowNotMinimized(tabId);
+    await assertWindowNotMinimized(tabId);
+    if (params.action !== 'move') await enableFocusEmulation(tabId);
     const last = pointers.get(tabId);
     const target = params.selector || params.x !== undefined || params.y !== undefined || params.action === 'move' || !last ? await point(tabId, params) : last;
     return { action: params.action, ...await mouse(tabId, types[params.action], target, params) };
@@ -826,6 +844,7 @@ async function dispatch(method, params = {}) {
   if (method === 'page.type') {
     if (typeof params.text !== 'string') throw new Error('text must be a string');
     await assertWindowNotMinimized(tabId);
+    await enableFocusEmulation(tabId);
     if (params.selector || params.ref) await pageCall(tabId, targetAction, { ...params, action: 'type' });
     // `keys` sends real keydown/keypress/keyup per character, which is what
     // comboboxes and autocompletes listen to; the default inserts text in one go.
@@ -841,6 +860,7 @@ async function dispatch(method, params = {}) {
     const count = params.count ?? 1;
     if (!Number.isInteger(count) || count < 1 || count > 100) throw new Error('count must be an integer from 1 to 100');
     await assertWindowNotMinimized(tabId);
+    await enableFocusEmulation(tabId);
     for (let i = 0; i < count; i++) await pressKey(tabId, params);
     return { pressed: true, ...(count > 1 ? { count } : {}) };
   }
@@ -864,14 +884,14 @@ async function dispatch(method, params = {}) {
       } catch (error) {
         if (!error.cdpTimeout) throw error;
         lastError = error;
-        await chrome.tabs.update(tabId, { active: true }).catch(() => {});
-        await cdp(tabId, 'Page.bringToFront', {}, { timeoutMs: 3000, cancelOnTimeout: false }).catch(() => {});
+        await enableFocusEmulation(tabId);
       }
     }
     throw new Error(`Page.captureScreenshot timed out ${SCREENSHOT_ATTEMPTS} times (${SCREENSHOT_TIMEOUT_MS}ms each); the tab may be hidden, frozen or busy. ${lastError.message}`);
   }
   if (method === 'cdp.send') {
     if (typeof params.method !== 'string') throw new Error('CDP method must be a string');
+    if (FORBIDDEN_CDP_METHODS.has(params.method)) throw new Error(`CDP method ${params.method} is disabled to preserve background-only operation`);
     await assertWindowNotMinimized(tabId);
     return cdp(tabId, params.method, params.params || {});
   }
@@ -984,8 +1004,17 @@ chrome.tabs.onRemoved.addListener(id => {
   idleTabs.delete(id); pointers.delete(id); saveIdleTabs().catch(() => {});
 });
 chrome.tabs.onCreated.addListener(tab => {
-  // Links/popups opened by agent-owned tabs inherit their lifetime.
-  if (idleTabs.has(tab.openerTabId)) touchIdleTab(tab.id, true).catch(() => {});
+  // Links/popups opened by agent-owned tabs inherit their lifetime and stay unfocused.
+  if (idleTabs.has(tab.openerTabId)) {
+    touchIdleTab(tab.id, true).catch(() => {});
+    if (Number.isInteger(tab.windowId)) {
+      chrome.windows.get(tab.windowId).then(win => {
+        if (win?.focused && win.type === 'popup') {
+          return chrome.windows.update(tab.windowId, { focused: false });
+        }
+      }).catch(() => {});
+    }
+  }
 });
 chrome.tabs.onActivated.addListener(({ tabId }) => touchIdleTab(tabId).catch(() => {}));
 chrome.tabGroups.onRemoved.addListener(group => {
