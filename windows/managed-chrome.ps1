@@ -27,7 +27,8 @@ param(
   [string]$UserDataDir = (Join-Path $env:LOCALAPPDATA 'Google\Chrome\User Data'),
   [string]$Chrome = 'C:\Program Files\Google\Chrome\Application\chrome.exe',
   [string]$Browser = 'orin',
-  [string]$TabBackup = (Join-Path $env:USERPROFILE '.agent-browser\managed-chrome-tabs.json')
+  [string]$TabBackup = (Join-Path $env:USERPROFILE '.agent-browser\managed-chrome-tabs.json'),
+  [int]$ActiveIdleSeconds = 300
 )
 $ErrorActionPreference = 'Stop'
 $TaskName = 'Agent Browser Managed Chrome'
@@ -57,11 +58,115 @@ function Save-Tabs {
   } catch { Write-Warning "Tab backup skipped: $($_.Exception.Message)" }
 }
 
+$Win32Helper = @"
+using System;
+using System.Runtime.InteropServices;
+
+public static class AgentBrowserManagedChromeWin32 {
+  public const int STARTF_USESHOWWINDOW = 0x00000001;
+  public const short SW_SHOWNOACTIVATE = 4;
+
+  [StructLayout(LayoutKind.Sequential)]
+  public struct LASTINPUTINFO {
+    public uint cbSize;
+    public uint dwTime;
+  }
+
+  [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+  public struct STARTUPINFO {
+    public int cb;
+    public string lpReserved;
+    public string lpDesktop;
+    public string lpTitle;
+    public int dwX;
+    public int dwY;
+    public int dwXSize;
+    public int dwYSize;
+    public int dwXCountChars;
+    public int dwYCountChars;
+    public int dwFillAttribute;
+    public int dwFlags;
+    public short wShowWindow;
+    public short cbReserved2;
+    public IntPtr lpReserved2;
+    public IntPtr hStdInput;
+    public IntPtr hStdOutput;
+    public IntPtr hStdError;
+  }
+
+  [StructLayout(LayoutKind.Sequential)]
+  public struct PROCESS_INFORMATION {
+    public IntPtr hProcess;
+    public IntPtr hThread;
+    public int dwProcessId;
+    public int dwThreadId;
+  }
+
+  [DllImport("user32.dll")]
+  public static extern bool GetLastInputInfo(ref LASTINPUTINFO plii);
+
+  [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+  public static extern bool CreateProcess(
+    string lpApplicationName,
+    string lpCommandLine,
+    IntPtr lpProcessAttributes,
+    IntPtr lpThreadAttributes,
+    bool bInheritHandles,
+    uint dwCreationFlags,
+    IntPtr lpEnvironment,
+    string lpCurrentDirectory,
+    ref STARTUPINFO lpStartupInfo,
+    out PROCESS_INFORMATION lpProcessInformation
+  );
+
+  [DllImport("kernel32.dll")]
+  public static extern bool CloseHandle(IntPtr hObject);
+
+  public static double GetUserIdleSeconds() {
+    var info = new LASTINPUTINFO();
+    info.cbSize = (uint)Marshal.SizeOf(info);
+    if (!GetLastInputInfo(ref info)) return double.PositiveInfinity;
+    uint elapsedMs = unchecked((uint)Environment.TickCount - info.dwTime);
+    return elapsedMs / 1000.0;
+  }
+
+  public static int StartNoActivate(string exePath, string commandLine) {
+    var si = new STARTUPINFO();
+    si.cb = Marshal.SizeOf(si);
+    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_SHOWNOACTIVATE;
+    PROCESS_INFORMATION pi;
+    if (!CreateProcess(exePath, commandLine, IntPtr.Zero, IntPtr.Zero, false, 0, IntPtr.Zero, null, ref si, out pi)) {
+      throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+    }
+    int pid = pi.dwProcessId;
+    CloseHandle(pi.hProcess);
+    CloseHandle(pi.hThread);
+    return pid;
+  }
+}
+"@
+
+function Ensure-Win32Helper {
+  if (-not ('AgentBrowserManagedChromeWin32' -as [type])) {
+    Add-Type -TypeDefinition $Win32Helper
+  }
+}
+
+function Format-CommandLine($exePath, $argList) {
+  $quoted = @("`"$exePath`"") + ($argList | ForEach-Object {
+    if ($_ -match '[\s"]') { '"' + ($_ -replace '"', '\"') + '"' } else { $_ }
+  })
+  $quoted -join ' '
+}
+
 function Start-ManagedChrome {
+  Ensure-Win32Helper
   $chromeArgs = @($RequiredFlags) + @("--profile-directory=$ProfileDirectory", '--restore-last-session')
   if ($CustomDataDir) { $chromeArgs += "--user-data-dir=$UserDataDir" }
-  Start-Process -FilePath $Chrome -ArgumentList $chromeArgs | Out-Null
-  Write-Output "Started Chrome with: $($chromeArgs -join ' ')"
+  $cmdLine = Format-CommandLine $Chrome $chromeArgs
+  $pidLaunched = [AgentBrowserManagedChromeWin32]::StartNoActivate($Chrome, $cmdLine)
+  Write-Output "Started Chrome (PID $pidLaunched, SW_SHOWNOACTIVATE) with: $($chromeArgs -join ' ')"
 }
 
 if ($Install) {
@@ -114,11 +219,17 @@ if ($Restart) {
   return
 }
 
-# -Ensure (default): only start when nothing is running.
+# -Ensure (default): only start when nothing is running and the user is idle.
 if ($main) {
   if ($main[0].CommandLine -and -not (Test-Flags $main[0].CommandLine)) {
     Write-Warning 'Chrome is running without the anti-backgrounding flags; run -Restart to relaunch it.'
   }
+  return
+}
+Ensure-Win32Helper
+$idleSeconds = [AgentBrowserManagedChromeWin32]::GetUserIdleSeconds()
+if ($idleSeconds -lt $ActiveIdleSeconds) {
+  Write-Output "User is active (idle $([math]::Round($idleSeconds))s < ${ActiveIdleSeconds}s); skipping Chrome launch."
   return
 }
 Start-ManagedChrome

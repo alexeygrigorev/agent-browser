@@ -135,6 +135,8 @@ test('bridge windows.background creates and places behind without focus, and aut
   assert.equal(created.tabId, 20);
   assert.equal(created.focused, false);
   assert.equal(created.focusPreserved, true);
+  assert.equal(created.foregroundBefore.hwnd, 777);
+  assert.equal(created.foregroundAfter.hwnd, created.foregroundBefore.hwnd);
   assert.equal(created.foregroundBefore.title, 'Alexey Editor');
   assert.equal(created.foregroundAfter.title, 'Alexey Editor');
 
@@ -144,6 +146,14 @@ test('bridge windows.background creates and places behind without focus, and aut
   assert.equal(snap.text, 'ok');
   assert.equal(winState, 'normal');
   assert.equal(placedBehindCalls, 2);
+
+  // Explicit restore when minimized preserves OS foreground HWND
+  winState = 'minimized';
+  const restored = await client.call('windows.background', { restore: true });
+  assert.equal(restored.action, 'restored');
+  assert.equal(restored.focusPreserved, true);
+  assert.equal(restored.foregroundBefore.hwnd, 777);
+  assert.equal(restored.foregroundAfter.hwnd, restored.foregroundBefore.hwnd);
 
   // Explicit restore when already normal returns already_normal
   const already = await client.call('windows.background', { restore: true });
