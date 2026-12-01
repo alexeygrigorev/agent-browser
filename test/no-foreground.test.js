@@ -1,9 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readdir, readFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { join, relative } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
-const ROOT = new URL('..', import.meta.url).pathname;
+const ROOT = fileURLToPath(new URL('..', import.meta.url));
 
 async function collectFiles(dir) {
   const entries = await readdir(dir, { withFileTypes: true });
@@ -41,7 +42,7 @@ test('static scan: no foregrounding APIs or foreground Start-Process outside exp
   ];
 
   for (const file of files) {
-    const rel = file.slice(ROOT.length).replace(/\\/g, '/');
+    const rel = relative(ROOT, file).replace(/\\/g, '/');
     const content = await readFile(file, 'utf8');
     const lines = content.split(/\r?\n/);
     const allowed = allowlist[rel] || [];
