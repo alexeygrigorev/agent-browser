@@ -158,7 +158,8 @@ ${help}`);
     autoStart = false;
   }
   if (command === 'serve') {
-    const bridge = createBridge({ port, onDiagnostic: event => {
+    // Restart onto a pulled checkout once idle; clients and the desktop daemon autostart it again.
+    const bridge = createBridge({ port, autoRestartInterval: 60000, onRestart: () => { bridge.close().finally(() => process.exit(0)); }, onDiagnostic: event => {
       console.error(`[browser-bridge] ${JSON.stringify(event)}`);
       if (event.event === 'extension_mismatch') {
         const label = event.browser.name || event.browser.id;

@@ -29,7 +29,7 @@ async function fixture(t, timeout = 2000, options = {}) {
     ws.send(JSON.stringify(hello));
     return { ws, response: await response };
   }
-  return { base, request, command, connect };
+  return { base, request, command, connect, checkForUpdate: bridge.checkForUpdate };
 }
 
 test('local agents need no token; browser origins, fetch metadata, and rebound hosts are rejected', async t => {
@@ -237,4 +237,29 @@ test('extension reload explains the one manual reload an older extension needs, 
   stuck.ws.on('message', raw => stuck.ws.send(JSON.stringify({ id: JSON.parse(raw).id, result: { reloading: true } })));
   const timedOut = await request('/command', { method: 'POST', body: JSON.stringify({ method: 'extension.reload', params: {}, browser: 'stuck' }) });
   assert.match((await timedOut.json()).error, /did not reconnect within 0.2s/);
+});
+
+test('an idle bridge restarts itself onto a pulled checkout; a busy one waits (intake 4b6f6d3f)', async t => {
+  const started = 'a'.repeat(40);
+  let head = started, restarts = 0;
+  const events = [];
+  const fx = await fixture(t, 2000, { readHead: () => head, onRestart: () => { restarts++; }, onDiagnostic: event => events.push(event) });
+  assert.equal(fx.checkForUpdate(), false, 'same checkout');
+  head = null;
+  assert.equal(fx.checkForUpdate(), false, 'unreadable checkout');
+  head = 'f'.repeat(40);
+  // A command in flight keeps the old bridge running.
+  const { ws } = await fx.connect();
+  const inflight = fx.command('tabs.list');
+  await new Promise(resolve => ws.once('message', resolve));
+  assert.equal(fx.checkForUpdate(), false);
+  assert.equal(restarts, 0);
+  assert.ok(events.some(event => event.event === 'bridge_restart_deferred'));
+  ws.close();
+  await inflight.catch(() => {});
+  await new Promise(resolve => setTimeout(resolve, 50));
+  assert.equal(fx.checkForUpdate(), true);
+  assert.equal(restarts, 1);
+  assert.deepEqual(events.find(event => event.event === 'bridge_restart_for_update'), { event: 'bridge_restart_for_update', from: started, to: head });
+  assert.equal(fx.checkForUpdate(), false, 'restart is requested once');
 });

@@ -12,14 +12,14 @@ import { pipeline } from 'node:stream/promises';
 import { extensionDir as defaultExtensionDir, gitHead, localCode, packageVersion } from './extension-code.js';
 import { createWindowController } from './windows-window.js';
 
-export function createBridge({ port = 19333, timeout = 30000, reloadTimeout = 25000, onDiagnostic = () => {}, names = createBrowserNames(), files = createFiles(), teachOptions = {}, extensionDir = defaultExtensionDir, windowController = createWindowController() } = {}) {
+export function createBridge({ port = 19333, timeout = 30000, reloadTimeout = 25000, autoRestartInterval = 0, onRestart = () => {}, readHead = gitHead, onDiagnostic = () => {}, names = createBrowserNames(), files = createFiles(), teachOptions = {}, extensionDir = defaultExtensionDir, windowController = createWindowController() } = {}) {
   const browsers = new Map();
   const pending = new Map();
   const reconnects = new Map();
   const reloads = new Set();
   const activeRequests = new Map();
   // The code this bridge process started with; a later pull only takes effect after a restart.
-  const bridgeInfo = { version: packageVersion(), git: gitHead() };
+  const bridgeInfo = { version: packageVersion(), git: readHead() };
   // Compares the code the extension reports with this bridge's extension directory.
   async function describeExtension(hello) {
     const version = typeof hello.version === 'string' ? hello.version.slice(0, 40) : null;
@@ -28,7 +28,7 @@ export function createBridge({ port = 19333, timeout = 30000, reloadTimeout = 25
     return { version, code, expected, current: code ? (expected ? code === expected : null) : false };
   }
   const extensionInfo = browser => {
-    const head = gitHead();
+    const head = readHead();
     return { browser: metadata(browser), extension: browser.extension, capabilities: { safeReload: true }, bridge: { ...bridgeInfo, ...(head && head !== bridgeInfo.git ? { checkout: head, restartNeeded: true } : {}) } };
   };
   const waitForReconnect = (id, previous) => new Promise((resolve, reject) => {
@@ -334,10 +334,31 @@ export function createBridge({ port = 19333, timeout = 30000, reloadTimeout = 25
       });
     });
   });
+  // A pulled checkout only takes effect after a restart. When enabled, the bridge
+  // restarts itself onto the new checkout as soon as it is idle (no commands,
+  // reloads, recordings or teach sessions), never interrupting running work; the
+  // next client call or daemon autostarts the current code.
+  const idle = () => !pending.size && !activeRequests.size && !reloads.size
+    && !recordings.list().length && teach.status().state === 'idle';
+  let restarting = false;
+  const checkForUpdate = () => {
+    if (restarting) return false;
+    const head = readHead();
+    if (!head || !bridgeInfo.git || head === bridgeInfo.git) return false;
+    if (!idle()) { onDiagnostic({ event: 'bridge_restart_deferred', reason: 'busy', from: bridgeInfo.git, to: head }); return false; }
+    restarting = true;
+    onDiagnostic({ event: 'bridge_restart_for_update', from: bridgeInfo.git, to: head });
+    onRestart();
+    return true;
+  };
+  const updateTimer = autoRestartInterval > 0 ? setInterval(checkForUpdate, autoRestartInterval) : null;
+  updateTimer?.unref?.();
   return {
     server,
+    checkForUpdate,
     listen: () => new Promise((resolve, reject) => { server.once('error', reject); server.listen(port, '127.0.0.1', () => resolve(server.address())); }),
     async close() {
+      if (updateTimer) clearInterval(updateTimer);
       try { await Promise.all([recordings.close(), teach.close()]); }
       finally { for (const ws of wss.clients) ws.terminate(); wss.close(); await new Promise(resolve => server.close(resolve)); }
     }
