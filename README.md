@@ -403,7 +403,10 @@ Agent-created tabs and their popups close after **15 minutes without a command
 targeting that tab**. The extension checks once a minute, including while the
 CLI or remote connection is offline. Commands and selecting a tab reset its
 timer; pinned tabs and audible media are retained. Manually opened tabs are
-never enrolled just because an agent inspects them. `groups.release` hands an
+never enrolled just because an agent inspects them. Open the Agent Browser
+Bridge popup and expand the auto-close list to see which tabs are scheduled.
+`tabs.list` reports the same ownership as `autoClose`, including pinned tabs.
+`groups.release` hands an
 agent tab back to you and removes its timer. Timers survive service-worker
 restarts within the current Chrome session. This applies equally to local and
 remote agents. A local extension setting, `tabIdleMinutes` (1–1440 minutes,
