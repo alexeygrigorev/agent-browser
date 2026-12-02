@@ -6,12 +6,13 @@ import { randomUUID, webcrypto } from 'node:crypto';
 import { readdir } from 'node:fs/promises';
 import { localCode } from '../src/extension-code.js';
 
-async function setup({ clickStep = step => step.action === 'confirm' ? { ok: true } : step.action === 'landing' ? { landed: true } : { x: step.x ?? 25, y: step.y ?? 40, target: 'button' }, beforeCommand = async () => {}, config = { enabled: true, token: 'a'.repeat(32) }, sessionConfig = {}, initialGroups = [], uploadNode = { localName: 'input', attributes: ['type', 'file', 'multiple', ''] } } = {}) {
+async function setup({ clickStep = step => step.action === 'confirm' ? { ok: true } : step.action === 'landing' ? { landed: true } : { x: step.x ?? 25, y: step.y ?? 40, target: 'button' }, beforeCommand = async () => {}, config = { enabled: true, token: 'a'.repeat(32) }, sessionConfig = {}, existingAlarms = [], beforeRemove = async () => {}, initialGroups = [], uploadNode = { localName: 'input', attributes: ['type', 'file', 'multiple', ''] } } = {}) {
   const calls = [];
   const stored = { ...config };
   let listener;
   let socket;
   let alarm;
+  const alarms = new Map(existingAlarms.map(name => [name, { name }]));
   let connections = 0;
   let generatedIds = 0;
   let reloads = 0;
@@ -89,7 +90,7 @@ async function setup({ clickStep = step => step.action === 'confirm' ? { ok: tru
       query: async query => [...tabs.values()].filter(tab => query.groupId === undefined || tab.groupId === query.groupId).map(tab => ({ ...tab })),
       create: async params => { const tab = { id: 20, windowId: 1, groupId: -1, ...params }; tabs.set(tab.id, tab); return { ...tab }; },
       update: async (id, params) => { Object.assign(tabs.get(id), params); return { ...tabs.get(id) }; },
-      remove: async id => { tabs.delete(id); },
+      remove: async id => { await beforeRemove(id); tabs.delete(id); },
       group: async params => {
         calls.push(['tabs.group', params]);
         if (params.tabIds.some(id => windows.get(tabs.get(id).windowId)?.type !== 'normal')) throw new Error('Grouping is not supported by tabs in this window.');
@@ -119,7 +120,11 @@ async function setup({ clickStep = step => step.action === 'confirm' ? { ok: tru
         return query.id === undefined ? [...downloads.values()].filter(item => !query.state || item.state === query.state).slice(0, query.limit) : [downloads.get(query.id)].filter(Boolean);
       }
     },
-    alarms: { create() {}, onAlarm: { addListener(fn) { alarm = fn; } } },
+    alarms: {
+      get: async name => alarms.get(name),
+      create: async (name, options) => { calls.push(['alarms.create', name, options]); alarms.set(name, { name, ...options }); },
+      onAlarm: { addListener(fn) { alarm = fn; } }
+    },
     runtime: { id: 'extension-id', onMessage: { addListener(fn) { listener = fn; } }, onInstalled: { addListener() {} }, onStartup: { addListener() {} },
       getManifest: () => ({ version: '0.1.0' }), getURL: path => `chrome-extension://extension-id/${path}`, reload: () => { reloads++; } }
   };
@@ -725,15 +730,38 @@ test('extension reload replies with the running code, then reloads even while th
   await click;
 });
 
+test('worker startup preserves the next scheduled idle sweep', async () => {
+  const restarted = await setup({ existingAlarms: ['idle-tabs'] });
+  assert.deepEqual(restarted.calls.filter(([name]) => name === 'alarms.create').map(call => call[1]), ['reconnect']);
+});
+
 test('idle cleanup closes only agent-created tabs after fifteen minutes and survives disconnection', async () => {
   const s = await setup();
   await s.command('tabs.create', { url: 'https://example.test' });
+  const tabs = (await s.command('tabs.list')).result;
+  assert.equal(tabs.find(tab => tab.id === 20).autoClose, true);
+  assert.equal(tabs.find(tab => tab.id === 7).autoClose, false);
+  assert.deepEqual(Array.from((await s.message({ type: 'status' })).autoCloseTabs), ['New Background']);
   s.advance(14 * 60000); await s.alarm('idle-tabs'); assert.ok(s.tabs.has(20));
   await s.command('page.snapshot', { tabId: 20 });
   s.advance(14 * 60000); await s.alarm('idle-tabs'); assert.ok(s.tabs.has(20));
   await s.message({ type: 'disconnect' });
   s.advance(60001); await s.alarm('idle-tabs'); assert.ok(!s.tabs.has(20));
   assert.ok(s.tabs.has(7), 'manually opened tabs remain');
+});
+
+test('idle cleanup retains ownership when Chrome temporarily refuses to close a tab', async () => {
+  let refuse = true;
+  const s = await setup({ beforeRemove: async () => {
+    if (refuse) throw new Error('Tabs cannot be edited right now');
+  } });
+  await s.command('tabs.create');
+  s.advance(16 * 60000);
+  await s.alarm('idle-tabs');
+  assert.ok(s.tabs.has(20));
+  refuse = false;
+  await s.alarm('idle-tabs');
+  assert.ok(!s.tabs.has(20));
 });
 
 test('idle ownership survives worker restart; releasing a tab removes its timer', async () => {

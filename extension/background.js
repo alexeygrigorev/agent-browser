@@ -39,7 +39,14 @@ async function closeIdleTabs() {
       // Pinned tabs belong to the person; audible media is still in use.
       if (tab.pinned || tab.audible) { await touchIdleTab(id); continue; }
       await chrome.tabs.remove(id);
-    } catch { /* A tab may already have been closed. */ }
+    } catch (error) {
+      // Chrome can temporarily refuse tab edits, for example while a tab is
+      // being dragged. Keep the timer and retry on the next sweep.
+      if (!/^No tab(?: with id|$)/i.test(error.message)) {
+        console.warn('Agent Browser could not close idle tab', id, error.message);
+        continue;
+      }
+    }
     idleTabs.delete(id);
     pointers.delete(id);
   }
@@ -74,6 +81,11 @@ const startup = chrome.storage.local.get(['enabled', 'paused', 'connectionError'
   }
   if (!enabled) status = 'Paused';
   if (enabled) connect();
+  // Recreating an existing alarm pushes its deadline back. A worker woken
+  // regularly by the shorter reconnect alarm must keep the idle deadline.
+  for (const [name, periodInMinutes] of [['reconnect', 0.5], ['idle-tabs', 1]]) {
+    if (!await chrome.alarms.get(name)) await chrome.alarms.create(name, { periodInMinutes });
+  }
 });
 
 async function attach(tabId) {
@@ -748,7 +760,8 @@ async function dispatch(method, params = {}) {
     return (await chrome.tabs.query({})).map(({ id, windowId, title, url, active, status, groupId, openerTabId }) => ({
       id, windowId, windowType: windows.get(windowId)?.type || 'unknown', windowState: windows.get(windowId)?.state || 'unknown', windowFocused: windows.get(windowId)?.focused ?? false,
       title, url, active, status, groupId, ...(openerTabId === undefined ? {} : { openerTabId }),
-      managed: [...managedGroups.values()].some(group => group.id === groupId)
+      managed: [...managedGroups.values()].some(group => group.id === groupId),
+      autoClose: idleTabs.has(id)
     }));
   }
   if (method === 'tabs.create') {
@@ -1025,8 +1038,6 @@ chrome.tabGroups.onRemoved.addListener(group => {
 // loading the script is enough to connect.
 chrome.runtime.onInstalled.addListener(() => {});
 chrome.runtime.onStartup.addListener(() => {});
-chrome.alarms.create('reconnect', { periodInMinutes: 0.5 });
-chrome.alarms.create('idle-tabs', { periodInMinutes: 1 });
 chrome.alarms.onAlarm.addListener(async ({ name }) => {
   await startup;
   if (name === 'idle-tabs') await closeIdleTabs();
@@ -1044,7 +1055,11 @@ chrome.runtime.onMessage.addListener((message, sender, reply) => {
       await chrome.storage.local.set({ enabled: true, paused: false });
       connect();
     }
-    reply({ enabled, status, browser });
+    const autoCloseTabs = message.type === 'status' && idleTabs.size
+      ? (await chrome.tabs.query({})).filter(tab => idleTabs.has(tab.id) && !tab.pinned)
+        .map(tab => tab.title || tab.pendingUrl || tab.url || 'Untitled tab')
+      : [];
+    reply({ enabled, status, browser, tabIdleMinutes, autoCloseTabs });
   })().catch(error => reply({ enabled, status: error.message, browser }));
   return true;
 });
