@@ -20,6 +20,7 @@ const busyTabs = new Map();
 const commands = new Map();
 const pendingCdp = new Map();
 const CDP_TIMEOUT_MS = 20000;
+const TAB_CLOSE_TIMEOUT_MS = 20000;
 const SCREENSHOT_TIMEOUT_MS = 7000;
 const SCREENSHOT_ATTEMPTS = 3;
 let tabIdleMinutes = 15;
@@ -803,7 +804,19 @@ async function dispatch(method, params = {}) {
     if (params.promptText !== undefined && typeof params.promptText !== 'string') throw new Error('promptText must be a string');
     return cdp(tabId, 'Page.handleJavaScriptDialog', { accept: params.accept, ...(params.promptText === undefined ? {} : { promptText: params.promptText }) });
   }
-  if (method === 'tabs.close') { await chrome.tabs.remove(tabId); pointers.delete(tabId); return { closed: true }; }
+  if (method === 'tabs.close') {
+    let timer;
+    const deadline = new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error(`tabs.close timed out after ${TAB_CLOSE_TIMEOUT_MS}ms; Chrome may still close tab ${tabId}`)), TAB_CLOSE_TIMEOUT_MS);
+    });
+    try {
+      await Promise.race([chrome.tabs.remove(tabId), deadline]);
+    } finally {
+      clearTimeout(timer);
+    }
+    pointers.delete(tabId);
+    return { closed: true };
+  }
   if (method === 'groups.manage') return manageTab(tabId, params);
   if (method === 'groups.release') {
     idleTabs.delete(tabId);

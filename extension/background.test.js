@@ -234,6 +234,19 @@ test('handles a JavaScript dialog while a page action is blocked on the command 
   await click;
 });
 
+test('a hung tabs.close reports a timeout and lets the queued tabs.list run', async () => {
+  const { socket, runTimer } = await setup({ beforeRemove: () => new Promise(() => {}) });
+  const close = socket.onmessage({ data: JSON.stringify({ id: 'close', method: 'tabs.close', params: { tabId: 7 } }) });
+  const list = socket.onmessage({ data: JSON.stringify({ id: 'list', method: 'tabs.list' }) });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.ok(!socket.sent.some(item => item.id === 'close' || item.id === 'list'));
+
+  await runTimer(20000);
+  await Promise.all([close, list]);
+  assert.match(socket.sent.find(item => item.id === 'close').error, /tabs\.close timed out after 20000ms/);
+  assert.deepEqual(socket.sent.find(item => item.id === 'list').result.map(tab => tab.id), [7, 8, 9]);
+});
+
 test('a hung CDP call exposes safe diagnostics, cancels queued actions and releases the queue', async () => {
   let release;
   const blocked = new Promise(resolve => { release = resolve; });
