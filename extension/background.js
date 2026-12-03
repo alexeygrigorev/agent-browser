@@ -910,8 +910,6 @@ async function dispatch(method, params = {}) {
     await assertWindowNotMinimized(tabId);
     await enableFocusEmulation(tabId);
     if (params.selector || params.ref) await pageCall(tabId, targetAction, { ...params, action: 'type' });
-    // `keys` sends real keydown/keypress/keyup per character, which is what
-    // comboboxes and autocompletes listen to; the default inserts text in one go.
     // `keys` sends real keydown/keyup per character, which is what
     // comboboxes and autocompletes listen to; the default inserts text in one go.
     // Characters without a physical US key (such as non-ASCII letters or emoji)
