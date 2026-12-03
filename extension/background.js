@@ -581,7 +581,8 @@ async function click(tabId, params) {
 }
 
 
-const keyCodes = { Enter: 13, Tab: 9, Escape: 27, Backspace: 8, Delete: 46, ArrowLeft: 37, ArrowUp: 38, ArrowRight: 39, ArrowDown: 40, ' ': 32, Home: 36, End: 35, PageUp: 33, PageDown: 34, Insert: 45 };
+const keyCodes = { Enter: 13, Tab: 9, Escape: 27, Backspace: 8, Delete: 46, ArrowLeft: 37, ArrowUp: 38, ArrowRight: 39, ArrowDown: 40, ' ': 32, Home: 36, End: 35, PageUp: 33, PageDown: 34, Insert: 45, '.': 0xBE };
+const printableDomCodes = { ' ': 'Space', '.': 'Period' };
 const modifierBits = { Alt: 1, Control: 2, Ctrl: 2, Meta: 4, Cmd: 4, Shift: 8 };
 // Accepts "Enter", "ArrowDown", "a", or a combo such as "Control+a" / "Shift+Tab".
 async function pressKey(tabId, params) {
@@ -593,7 +594,7 @@ async function pressKey(tabId, params) {
     modifiers |= modifierBits[part];
   }
   const printable = name.length === 1;
-  const code = params.code || (/^[a-z]$/i.test(name) ? `Key${name.toUpperCase()}` : /^[0-9]$/.test(name) ? `Digit${name}` : name === ' ' ? 'Space' : name);
+  const code = params.code || (/^[a-z]$/i.test(name) ? `Key${name.toUpperCase()}` : /^[0-9]$/.test(name) ? `Digit${name}` : Object.hasOwn(printableDomCodes, name) ? printableDomCodes[name] : name);
   const key = { key: name, code, windowsVirtualKeyCode: keyCodes[name] || (printable ? name.toUpperCase().charCodeAt(0) : 0), modifiers };
   // Characters typed with Control/Alt/Meta held produce shortcuts, not text.
   const text = name === 'Enter' ? '\r' : printable && !(modifiers & 7) ? name : undefined;

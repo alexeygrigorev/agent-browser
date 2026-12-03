@@ -860,6 +860,16 @@ test('page.key sends real key events with combos and repeat; page.type can send 
   assert.ok(!calls.some(([method]) => method === 'Input.insertText'));
 });
 
+test('page.type with keys sends a Windows period key down and up', async () => {
+  const { calls, command } = await setup();
+  assert.equal((await command('page.type', { tabId: 7, text: '.', keys: true })).result.keys, true);
+  const events = calls.filter(([method]) => method === 'Input.dispatchKeyEvent').map(([, , params]) => JSON.parse(JSON.stringify(params)));
+  assert.deepEqual(events, [
+    { type: 'keyDown', key: '.', code: 'Period', windowsVirtualKeyCode: 0xBE, modifiers: 0, text: '.' },
+    { type: 'keyUp', key: '.', code: 'Period', windowsVirtualKeyCode: 0xBE, modifiers: 0 }
+  ]);
+});
+
 test('screenshots retry in place after a CDP timeout without cancelling queued work', async () => {
   let captures = 0;
   const { calls, command, runTimer } = await setup({ beforeCommand: method => method === 'Page.captureScreenshot' && ++captures <= 2 ? new Promise(() => {}) : undefined });
