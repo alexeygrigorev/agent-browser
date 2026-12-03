@@ -581,8 +581,42 @@ async function click(tabId, params) {
 }
 
 
-const keyCodes = { Enter: 13, Tab: 9, Escape: 27, Backspace: 8, Delete: 46, ArrowLeft: 37, ArrowUp: 38, ArrowRight: 39, ArrowDown: 40, ' ': 32, Home: 36, End: 35, PageUp: 33, PageDown: 34, Insert: 45, '.': 0xBE };
-const printableDomCodes = { ' ': 'Space', '.': 'Period' };
+const keyCodes = { Enter: 13, Tab: 9, Escape: 27, Backspace: 8, Delete: 46, ArrowLeft: 37, ArrowUp: 38, ArrowRight: 39, ArrowDown: 40, Home: 36, End: 35, PageUp: 33, PageDown: 34, Insert: 45 };
+// Standard US QWERTY layout for all 95 printable ASCII characters (0x20-0x7E).
+// Mapping every printable ASCII character avoids falling back to charCodeAt(0),
+// whose 32-46 range collides with Space, PageUp/Down, End, Home, arrows, Insert, Delete.
+const usKeys = (() => {
+  const map = { ' ': { code: 'Space', vk: 0x20, shift: false } };
+  const shiftedDigits = ')!@#$%^&*(';
+  for (let i = 0; i < 10; i++) {
+    map[String(i)] = { code: `Digit${i}`, vk: 0x30 + i, shift: false };
+    map[shiftedDigits[i]] = { code: `Digit${i}`, vk: 0x30 + i, shift: true };
+  }
+  for (let i = 0; i < 26; i++) {
+    const upper = String.fromCharCode(0x41 + i);
+    const lower = String.fromCharCode(0x61 + i);
+    map[lower] = { code: `Key${upper}`, vk: 0x41 + i, shift: false };
+    map[upper] = { code: `Key${upper}`, vk: 0x41 + i, shift: true };
+  }
+  const oem = [
+    [';', ':', 'Semicolon', 0xBA],
+    ['=', '+', 'Equal', 0xBB],
+    [',', '<', 'Comma', 0xBC],
+    ['-', '_', 'Minus', 0xBD],
+    ['.', '>', 'Period', 0xBE],
+    ['/', '?', 'Slash', 0xBF],
+    ['`', '~', 'Backquote', 0xC0],
+    ['[', '{', 'BracketLeft', 0xDB],
+    ['\\', '|', 'Backslash', 0xDC],
+    [']', '}', 'BracketRight', 0xDD],
+    ["'", '"', 'Quote', 0xDE],
+  ];
+  for (const [unshifted, shifted, code, vk] of oem) {
+    map[unshifted] = { code, vk, shift: false };
+    map[shifted] = { code, vk, shift: true };
+  }
+  return map;
+})();
 const modifierBits = { Alt: 1, Control: 2, Ctrl: 2, Meta: 4, Cmd: 4, Shift: 8 };
 // Accepts "Enter", "ArrowDown", "a", or a combo such as "Control+a" / "Shift+Tab".
 async function pressKey(tabId, params) {
@@ -593,9 +627,12 @@ async function pressKey(tabId, params) {
     if (!Object.hasOwn(modifierBits, part)) throw new Error(`Unknown modifier ${part}; use Alt, Control, Meta, or Shift`);
     modifiers |= modifierBits[part];
   }
-  const printable = name.length === 1;
-  const code = params.code || (/^[a-z]$/i.test(name) ? `Key${name.toUpperCase()}` : /^[0-9]$/.test(name) ? `Digit${name}` : Object.hasOwn(printableDomCodes, name) ? printableDomCodes[name] : name);
-  const key = { key: name, code, windowsVirtualKeyCode: keyCodes[name] || (printable ? name.toUpperCase().charCodeAt(0) : 0), modifiers };
+  const usKey = Object.hasOwn(usKeys, name) ? usKeys[name] : null;
+  if (usKey?.shift) modifiers |= modifierBits.Shift;
+  const printable = [...name].length === 1;
+  const code = params.code || (usKey ? usKey.code : Object.hasOwn(keyCodes, name) ? name : printable ? '' : name);
+  const windowsVirtualKeyCode = usKey ? usKey.vk : (keyCodes[name] || 0);
+  const key = { key: name, code, windowsVirtualKeyCode, modifiers };
   // Characters typed with Control/Alt/Meta held produce shortcuts, not text.
   const text = name === 'Enter' ? '\r' : printable && !(modifiers & 7) ? name : undefined;
   await cdp(tabId, 'Input.dispatchKeyEvent', { ...key, type: text === undefined ? 'rawKeyDown' : 'keyDown', ...(text === undefined ? {} : { text }) });
@@ -875,8 +912,17 @@ async function dispatch(method, params = {}) {
     if (params.selector || params.ref) await pageCall(tabId, targetAction, { ...params, action: 'type' });
     // `keys` sends real keydown/keypress/keyup per character, which is what
     // comboboxes and autocompletes listen to; the default inserts text in one go.
+    // `keys` sends real keydown/keyup per character, which is what
+    // comboboxes and autocompletes listen to; the default inserts text in one go.
+    // Characters without a physical US key (such as non-ASCII letters or emoji)
+    // fall back to Input.insertText so they are never silently dropped.
     if (params.keys) {
-      for (const char of params.text) await pressKey(tabId, { key: char === '\n' ? 'Enter' : char });
+      for (const char of params.text) {
+        if (char === '\n') await pressKey(tabId, { key: 'Enter' });
+        else if (char === '\t') await pressKey(tabId, { key: 'Tab' });
+        else if (Object.hasOwn(usKeys, char)) await pressKey(tabId, { key: char });
+        else await cdp(tabId, 'Input.insertText', { text: char });
+      }
       return { typed: true, keys: true };
     }
     await cdp(tabId, 'Input.insertText', { text: params.text });

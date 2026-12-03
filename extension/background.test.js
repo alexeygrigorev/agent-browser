@@ -870,6 +870,60 @@ test('page.type with keys sends a Windows period key down and up', async () => {
   ]);
 });
 
+test('page.type with keys maps every printable ASCII character to US key codes and falls back to insertText for non-ASCII', async () => {
+  const { calls, command } = await setup();
+  const expected = [
+    [' ', 'Space', 0x20, 0],
+    ['!', 'Digit1', 0x31, 8], ['"', 'Quote', 0xDE, 8], ['#', 'Digit3', 0x33, 8], ['$', 'Digit4', 0x34, 8],
+    ['%', 'Digit5', 0x35, 8], ['&', 'Digit7', 0x37, 8], ["'", 'Quote', 0xDE, 0], ['(', 'Digit9', 0x39, 8],
+    [')', 'Digit0', 0x30, 8], ['*', 'Digit8', 0x38, 8], ['+', 'Equal', 0xBB, 8], [',', 'Comma', 0xBC, 0],
+    ['-', 'Minus', 0xBD, 0], ['.', 'Period', 0xBE, 0], ['/', 'Slash', 0xBF, 0],
+    ['0', 'Digit0', 0x30, 0], ['1', 'Digit1', 0x31, 0], ['2', 'Digit2', 0x32, 0], ['3', 'Digit3', 0x33, 0],
+    ['4', 'Digit4', 0x34, 0], ['5', 'Digit5', 0x35, 0], ['6', 'Digit6', 0x36, 0], ['7', 'Digit7', 0x37, 0],
+    ['8', 'Digit8', 0x38, 0], ['9', 'Digit9', 0x39, 0],
+    [':', 'Semicolon', 0xBA, 8], [';', 'Semicolon', 0xBA, 0], ['<', 'Comma', 0xBC, 8], ['=', 'Equal', 0xBB, 0],
+    ['>', 'Period', 0xBE, 8], ['?', 'Slash', 0xBF, 8], ['@', 'Digit2', 0x32, 8],
+    ['A', 'KeyA', 0x41, 8], ['B', 'KeyB', 0x42, 8], ['C', 'KeyC', 0x43, 8], ['D', 'KeyD', 0x44, 8],
+    ['E', 'KeyE', 0x45, 8], ['F', 'KeyF', 0x46, 8], ['G', 'KeyG', 0x47, 8], ['H', 'KeyH', 0x48, 8],
+    ['I', 'KeyI', 0x49, 8], ['J', 'KeyJ', 0x4A, 8], ['K', 'KeyK', 0x4B, 8], ['L', 'KeyL', 0x4C, 8],
+    ['M', 'KeyM', 0x4D, 8], ['N', 'KeyN', 0x4E, 8], ['O', 'KeyO', 0x4F, 8], ['P', 'KeyP', 0x50, 8],
+    ['Q', 'KeyQ', 0x51, 8], ['R', 'KeyR', 0x52, 8], ['S', 'KeyS', 0x53, 8], ['T', 'KeyT', 0x54, 8],
+    ['U', 'KeyU', 0x55, 8], ['V', 'KeyV', 0x56, 8], ['W', 'KeyW', 0x57, 8], ['X', 'KeyX', 0x58, 8],
+    ['Y', 'KeyY', 0x59, 8], ['Z', 'KeyZ', 0x5A, 8],
+    ['[', 'BracketLeft', 0xDB, 0], ['\\', 'Backslash', 0xDC, 0], [']', 'BracketRight', 0xDD, 0],
+    ['^', 'Digit6', 0x36, 8], ['_', 'Minus', 0xBD, 8], ['`', 'Backquote', 0xC0, 0],
+    ['a', 'KeyA', 0x41, 0], ['b', 'KeyB', 0x42, 0], ['c', 'KeyC', 0x43, 0], ['d', 'KeyD', 0x44, 0],
+    ['e', 'KeyE', 0x45, 0], ['f', 'KeyF', 0x46, 0], ['g', 'KeyG', 0x47, 0], ['h', 'KeyH', 0x48, 0],
+    ['i', 'KeyI', 0x49, 0], ['j', 'KeyJ', 0x4A, 0], ['k', 'KeyK', 0x4B, 0], ['l', 'KeyL', 0x4C, 0],
+    ['m', 'KeyM', 0x4D, 0], ['n', 'KeyN', 0x4E, 0], ['o', 'KeyO', 0x4F, 0], ['p', 'KeyP', 0x50, 0],
+    ['q', 'KeyQ', 0x51, 0], ['r', 'KeyR', 0x52, 0], ['s', 'KeyS', 0x53, 0], ['t', 'KeyT', 0x54, 0],
+    ['u', 'KeyU', 0x55, 0], ['v', 'KeyV', 0x56, 0], ['w', 'KeyW', 0x57, 0], ['x', 'KeyX', 0x58, 0],
+    ['y', 'KeyY', 0x59, 0], ['z', 'KeyZ', 0x5A, 0],
+    ['{', 'BracketLeft', 0xDB, 8], ['|', 'Backslash', 0xDC, 8], ['}', 'BracketRight', 0xDD, 8], ['~', 'Backquote', 0xC0, 8],
+  ];
+  assert.equal(expected.length, 95);
+  const text = expected.map(([ch]) => ch).join('');
+  assert.equal((await command('page.type', { tabId: 7, text, keys: true })).result.keys, true);
+  const events = calls.filter(([method]) => method === 'Input.dispatchKeyEvent').map(([, , params]) => JSON.parse(JSON.stringify(params)));
+  assert.equal(events.length, expected.length * 2);
+  expected.forEach(([ch, code, windowsVirtualKeyCode, modifiers], i) => {
+    assert.deepEqual(events[i * 2], { type: 'keyDown', key: ch, code, windowsVirtualKeyCode, modifiers, text: ch });
+    assert.deepEqual(events[i * 2 + 1], { type: 'keyUp', key: ch, code, windowsVirtualKeyCode, modifiers });
+  });
+
+  calls.length = 0;
+  assert.equal((await command('page.type', { tabId: 7, text: 'Café 😀', keys: true })).result.keys, true);
+  const inputCalls = calls.filter(([method]) => method === 'Input.dispatchKeyEvent' || method === 'Input.insertText');
+  assert.deepEqual(inputCalls.map(([method, , params]) => method === 'Input.insertText' ? ['insertText', params.text] : [params.type, params.key, params.code]), [
+    ['keyDown', 'C', 'KeyC'], ['keyUp', 'C', 'KeyC'],
+    ['keyDown', 'a', 'KeyA'], ['keyUp', 'a', 'KeyA'],
+    ['keyDown', 'f', 'KeyF'], ['keyUp', 'f', 'KeyF'],
+    ['insertText', 'é'],
+    ['keyDown', ' ', 'Space'], ['keyUp', ' ', 'Space'],
+    ['insertText', '😀'],
+  ]);
+});
+
 test('screenshots retry in place after a CDP timeout without cancelling queued work', async () => {
   let captures = 0;
   const { calls, command, runTimer } = await setup({ beforeCommand: method => method === 'Page.captureScreenshot' && ++captures <= 2 ? new Promise(() => {}) : undefined });

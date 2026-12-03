@@ -190,7 +190,7 @@ node bin/cli.js --browser main navigate 123 'https://mail.google.com/mail/u/0/#a
 node bin/cli.js --browser main navigate 123 https://example.com/app --wait-for '#ready'
 ```
 
-`key` and `type --keys` send trusted `Input.dispatchKeyEvent` input; `dispatchEvent(new KeyboardEvent(...))` from `page.evaluate` is untrusted and many comboboxes ignore it. `navigate` (`tabs.navigate`) waits until the tab is on the target URL, the document is complete and, for Gmail thread links (or any page with `--wait-for` / `waitFor`), the thread heading exists. A page that ignores a hash-only change gets one reload. The result has `settled` (`false` plus `missing` on timeout), the final `url` and `title`; `--no-wait` returns immediately.
+`key` and `type --keys` send trusted `Input.dispatchKeyEvent` input (characters without a US key, such as non-ASCII letters, fall back to `Input.insertText` so they are never dropped); `dispatchEvent(new KeyboardEvent(...))` from `page.evaluate` is untrusted and many comboboxes ignore it. `navigate` (`tabs.navigate`) waits until the tab is on the target URL, the document is complete and, for Gmail thread links (or any page with `--wait-for` / `waitFor`), the thread heading exists. A page that ignores a hash-only change gets one reload. The result has `settled` (`false` plus `missing` on timeout), the final `url` and `title`; `--no-wait` returns immediately.
 
 Screenshots (`Page.captureScreenshot`) hang on hidden or just-navigated tabs. The bridge retries them in place up to three times with a 7 second limit each, activating the tab between attempts, without detaching the debugger or cancelling queued commands. A retried result carries `attempts`; three timeouts end in an error that says so.
 

@@ -75,8 +75,8 @@ Simple workflow (also installed as browser):
                            pointer/mouse event sequence (--real disables, --synthetic forces it)
   key <tabId> <key> [--count <n>]  Press a real key: Enter, ArrowDown, Escape, a, or a combo like Control+a
   type <tabId> <text> [--selector <css>] [--keys] [--keep]
-                           Type text; --keys sends real keydown/keyup per character (comboboxes), --keep
-                           does not clear the field first
+                           Type text; --keys sends real keydown/keyup per US ASCII key (comboboxes) and
+                           falls back to insertText for non-ASCII characters; --keep does not clear first
   navigate <tabId> <URL> [--wait-for <selector>] [--no-wait]
                            Navigate and wait until the page renders (Gmail thread links wait for the thread)
   window background [URL] [--restore] [--window <id>]
